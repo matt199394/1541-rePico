@@ -6,6 +6,26 @@
  ***********************************/
 
 #include "gui.h"
+#include "fs_lock.h"
+
+#ifdef DIAG_TIMING
+extern volatile uint32_t diag_period_us;
+extern volatile uint16_t diag_max_late_us;
+extern volatile uint16_t diag_max_dur_us;
+extern volatile uint32_t diag_cnt_late2;
+extern volatile uint32_t diag_cnt_late10;
+extern volatile uint32_t diag_cnt_total;
+extern volatile uint32_t diag_cnt_R;
+extern volatile uint32_t diag_cnt_E;
+extern volatile uint32_t diag_cnt_B;
+extern volatile uint32_t diag_cnt_S;
+extern volatile uint32_t diag_cnt_brdy_jam;
+extern volatile uint32_t diag_cnt_sync_hijam;
+extern volatile uint32_t diag_cnt_sync_lofail;
+#ifdef DIAG_SYNC_MON
+extern volatile uint32_t diag_sync_edges;
+#endif
+#endif
 
 void show_longpress(void)
 {
@@ -26,7 +46,8 @@ void show_longpress(void)
 
     if (shown_time_steps != time_steps)
     {
-        display_setcursor(0,2);
+        const uint8_t bar_row = (LCD_LINE_COUNT > 2) ? 2 : (LCD_LINE_COUNT - 1);
+        display_setcursor(0,bar_row);
         for(int i=0; i<LCD_LINE_SIZE; i++)
         {
             if(i<time_steps)
@@ -81,6 +102,7 @@ void update_gui(void)
         } else if(KEY2_TIMEOUT1 == key_code)
         {
             key2_pressed = false;
+            set_gui_mode(GUI_MENU_MODE);
         } else if(KEY2_DOWN == key_code)
         {
             key2_pressed = true;
@@ -199,6 +221,83 @@ void update_gui(void)
             else
                 display_string(disp_motor_off_s);
         }
+#ifdef DIAG_TIMING
+        {
+            static uint32_t diag_last_draw_ms = 0;
+            static uint8_t diag_page = 0;
+            char l0[24];
+            char l1[24];
+
+            if (key_code == KEY0_DOWN)
+            {
+                diag_page = (uint8_t)((diag_page + 1) % 6);
+                diag_last_draw_ms = 0;
+            }
+            else if (key_code == KEY1_DOWN)
+            {
+                diag_page = (uint8_t)((diag_page == 0) ? 5 : (diag_page - 1));
+                diag_last_draw_ms = 0;
+            }
+
+            uint32_t now_ms = to_ms_since_boot(get_absolute_time());
+#ifdef DIAG_SOE_TOGGLE
+            {
+                static uint32_t diag_tog_last = 0;
+                if ((uint32_t)(now_ms - diag_tog_last) >= 3000)
+                {
+                    diag_tog_last = now_ms;
+                    static bool soe_state = false;
+                    soe_state = !soe_state;
+                    gpio_put(GPIO_SOE_GA, soe_state);
+                }
+            }
+#endif
+            if ((diag_last_draw_ms == 0) || ((uint32_t)(now_ms - diag_last_draw_ms) >= 500))
+            {
+                diag_last_draw_ms = now_ms ? now_ms : 1;
+                switch (diag_page)
+                {
+                    case 0:
+                        snprintf(l0, sizeof l0, "BRDYJAM %8lu", (unsigned long)diag_cnt_brdy_jam);
+                        snprintf(l1, sizeof l1, "SYNCHIJ %8lu", (unsigned long)diag_cnt_sync_hijam);
+                        break;
+                    case 1:
+                        snprintf(l0, sizeof l0, "SYNCLOF %8lu", (unsigned long)diag_cnt_sync_lofail);
+                        snprintf(l1, sizeof l1, "TRACK   %8lu", (unsigned long)((akt_half_track >> 1) + 1));
+                        break;
+                    case 2:
+                        snprintf(l0, sizeof l0, "R       %8lu", (unsigned long)diag_cnt_R);
+                        snprintf(l1, sizeof l1, "E       %8lu", (unsigned long)diag_cnt_E);
+                        break;
+                    case 3:
+                        snprintf(l0, sizeof l0, "B       %8lu", (unsigned long)diag_cnt_B);
+                        snprintf(l1, sizeof l1, "S       %8lu", (unsigned long)diag_cnt_S);
+                        break;
+                    case 4:
+                        snprintf(l0, sizeof l0, "TICKS   %8lu", (unsigned long)diag_cnt_total);
+#ifdef DIAG_SOE_TOGGLE
+                        snprintf(l1, sizeof l1, "SOE_GA  %8lu", (unsigned long)(gpio_get(GPIO_SOE_GA) ? 1 : 0));
+#else
+                        snprintf(l1, sizeof l1, "PERIOD  %8lu", (unsigned long)diag_period_us);
+#endif
+                        break;
+                    default:
+#ifdef DIAG_SYNC_MON
+                        snprintf(l0, sizeof l0, "SYNCEDG %8lu", (unsigned long)diag_sync_edges);
+                        snprintf(l1, sizeof l1, "MAXLATE %8lu", (unsigned long)diag_max_late_us);
+#else
+                        snprintf(l0, sizeof l0, "MAXLATE %8lu", (unsigned long)diag_max_late_us);
+                        snprintf(l1, sizeof l1, "MAXDUR  %8lu", (unsigned long)diag_max_dur_us);
+#endif
+                        break;
+                }
+                display_setcursor(0,0);
+                display_string(l0);
+                display_setcursor(0,1);
+                display_string(l1);
+            }
+        }
+#endif
         break;
 
     default:

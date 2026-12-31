@@ -8,12 +8,19 @@
 #include "files.h"
 #include "drive.h"
 #include "gui.h"
+#include "fs_lock.h"
 
 /////////////////////////////////////////////////////////////////////
 
 FRESULT mount_sdcard(const char* mount_path)
 {
     BYTE mount_option = 1; /* 0=Do not mount (delayed mount), 1=Mount immediately */
+
+    // an active file backed image keeps an open file handle on this volume
+    if (disk_image_file_active() && (0 != fs.fs_type))
+    {
+        return FR_OK;
+    }
 
     FRESULT fr = f_mount(&fs, mount_path, mount_option);
     if (FR_OK == fr)
@@ -28,6 +35,12 @@ FRESULT umount_sdcard(void)
     // reset path for next sd-card mount
     current_path[0]='/';
     current_path[1]=0;
+    // keep the SD card mounted while a file backed image (D64/G64) is active:
+    // G64 tracks are streamed from SD and D64 writeback needs the filesystem.
+    if (disk_image_file_active())
+    {
+        return FR_OK;
+    }
     return f_unmount("");
 }
 
@@ -83,10 +96,16 @@ void handle_menu_image(void)
                     display_data(' ');
                     sleep_ms(250/LCD_LINE_SIZE);
                 }
-                // simple approach: convert the complete track, all 19 sectors.. then select sector 2 and read 2 bytes
-                convert_gcr2d64track(DIRECTORY_TRACK);
-                selected_image_nr = *((uint16_t*) &d64_sector_puffer[1+2*D64_SECTOR_SIZE]);
-                datafile_blklimit = d64_sector_puffer[3+2*D64_SECTOR_SIZE];
+                // make sure the (possibly modified) active sector is in the raw D64 buffer
+                if (disk_active_dirty)
+                {
+                    (void) disk_active_flush();
+                }
+                // selector writes the selected entry number into the link-pointer field
+                // of directory sector 2 and the block limit into the following byte
+                uint8_t* dir_sector2 = &d64_image_buffer[(((uint32_t) d64_track_offset[DIRECTORY_TRACK]) << 8) + (2u * D64_SECTOR_SIZE)];
+                selected_image_nr = (uint16_t) dir_sector2[0] | ((uint16_t) dir_sector2[1] << 8);
+                datafile_blklimit = dir_sector2[2];
 
                 if (0 != selected_image_nr)
                 {
@@ -152,14 +171,16 @@ void insert_menu_image(char* menu_path, const uint8_t max_blocks)
         {
             stop_bytetimer();
             send_byte_ready = false;            // disable VIA transfer
-            
+            disk_close_image();
             menu_obj.content_type = MENU_CONTENT_DIR;
             menu_obj.dir_obj = &dir_object;
             create_menu_image(menu_path, &menu_obj, &id1, &id2, &num_max_tracks, image_filename, max_blocks);
+            disk_open_virtual_image();
 
             akt_track_pos = 0;
             selected_track = (INIT_TRACK << 1);
             akt_half_track = selected_track;
+            (void) disk_track_load(akt_half_track >> 1);
 
             send_byte_ready = true;             // enable VIA transfer
             is_image_mount = true;
@@ -198,16 +219,19 @@ void insert_txt_image(char* menu_path, FILINFO* entry_info, const uint8_t max_bl
     stop_bytetimer();
     send_byte_ready = false;            // disable VIA transfer
 
+    disk_close_image();
     menu_obj.content_type = MENU_CONTENT_FILE;
     menu_obj.file_obj = &fd;
     menu_obj.file_info = entry_info;
     create_menu_image(menu_path, &menu_obj, &id1, &id2, &num_max_tracks, image_filename, max_blocks);
+    disk_open_virtual_image();
 
     close_disk_image(&fd);
 
     akt_track_pos = 0;
     selected_track = (INIT_TRACK << 1);
     akt_half_track = selected_track;
+    (void) disk_track_load(akt_half_track >> 1);
 
     send_byte_ready = true;             // enable VIA transfer
     is_image_mount = true;
@@ -234,33 +258,59 @@ void filebrowser_update(uint8_t key_code)
     switch (key_code)
     {
     case KEY0_DOWN:
-        if(fb_cursor_pos > 0)
+        if (0 < fb_dir_entry_count)
         {
-            --fb_cursor_pos;
-            filebrowser_refresh();
-        }
-        else
-        {
-            if(fb_window_pos > 0)
+            uint16_t selected = fb_window_pos + fb_cursor_pos;
+            if (selected > 0)
             {
-                --fb_window_pos;
-                filebrowser_refresh();
+                if (fb_cursor_pos > 0)
+                {
+                    --fb_cursor_pos;
+                }
+                else
+                {
+                    --fb_window_pos;
+                }
             }
+            else
+            {
+                // wrap around to the last entry
+                if (fb_dir_entry_count > LCD_LINE_COUNT)
+                {
+                    fb_window_pos = fb_dir_entry_count - LCD_LINE_COUNT;
+                    fb_cursor_pos = LCD_LINE_COUNT - 1;
+                }
+                else
+                {
+                    fb_window_pos = 0;
+                    fb_cursor_pos = fb_dir_entry_count - 1;
+                }
+            }
+            filebrowser_refresh();
         }
         break;
     case KEY1_DOWN:
-        if((fb_cursor_pos < (LCD_LINE_COUNT-1)) && (fb_cursor_pos < (fb_dir_entry_count-1)))
+        if (0 < fb_dir_entry_count)
         {
-            ++fb_cursor_pos;
-            filebrowser_refresh();
-        }
-        else
-        {
-            if(fb_window_pos < (fb_dir_entry_count - LCD_LINE_COUNT))
+            uint16_t selected = fb_window_pos + fb_cursor_pos;
+            if ((selected + 1) < fb_dir_entry_count)
             {
-                ++fb_window_pos;
-                filebrowser_refresh();
+                if (fb_cursor_pos < (LCD_LINE_COUNT - 1))
+                {
+                    ++fb_cursor_pos;
+                }
+                else
+                {
+                    ++fb_window_pos;
+                }
             }
+            else
+            {
+                // wrap around to the first entry
+                fb_window_pos = 0;
+                fb_cursor_pos = 0;
+            }
+            filebrowser_refresh();
         }
         break;
     case KEY2_UP:
@@ -340,7 +390,14 @@ void filebrowser_update(uint8_t key_code)
             display_data('\xFF');
             display_print(fb_dir_entry[fb_cursor_pos].fname,fb_line_scroll_pos, LCD_LINE_SIZE-2 );
             display_setcursor(0,fb_cursor_pos);
-            display_setinverse(true);
+            if (display_is_lcd())
+            {
+                display_data('>');
+            }
+            else
+            {
+                display_setinverse(true);
+            }
         }
         else
         {
@@ -387,6 +444,8 @@ uint8_t open_dir_entry(FILINFO od_file_entry)
         return TYPE_DIR;
     }
 
+    disk_close_image();
+
     akt_image_type = open_disk_image(&fd, &od_file_entry);
 
     if(UNDEF_IMAGE == akt_image_type)
@@ -400,6 +459,7 @@ uint8_t open_dir_entry(FILINFO od_file_entry)
     }
 
     strcpy(image_filename, od_file_entry.fname);
+    disk_set_image_path(current_path, od_file_entry.fname);
 
     if(TXT_IMAGE == akt_image_type)
     {
@@ -407,11 +467,12 @@ uint8_t open_dir_entry(FILINFO od_file_entry)
         return TYPE_TXT;
     }
 
-    // read complete image
+    // read complete image / prepare streamed access
     if (0 < read_disk(&fd, akt_image_type, od_file_entry ))
     {
-        close_disk_image(&fd);  // we can close the image - everything needed is in ram now.
+        close_disk_image(&fd);  // descriptor is no longer needed (G64 uses its own handle)
         akt_track_pos = 0;
+        (void) disk_track_load(akt_half_track >> 1);
 
         send_byte_ready = true;         // enable VIA transfer
         is_image_mount = true;
@@ -429,6 +490,7 @@ uint8_t open_dir_entry(FILINFO od_file_entry)
         menu_set_entry_var1(&image_menu, M_WP_IMAGE, floppy_wp);
     } else {
         close_disk_image(&fd);
+        disk_close_image();
         akt_image_type = UNDEF_IMAGE;
         is_image_mount = false;
         return TYPE_NONE;
@@ -472,18 +534,40 @@ void filebrowser_refresh(void)
         ++i;
     }
 
+    const bool lcd = display_is_lcd();
+
     for (uint8_t j=0; j<i; j++)
     {
         display_setcursor(0,j);
-        if (fb_cursor_pos == j)
+        const bool selected = (fb_cursor_pos == j);
+        if (lcd)
         {
-            display_setinverse(true);
+            // column 0: selection marker '>', otherwise directory icon/space
+            if (selected)
+            {
+                display_data('>');
+            }
+            else if (fb_dir_entry[j].fattrib & AM_DIR)
+            {
+                display_data(display_dir_char);
+            }
+            else
+            {
+                display_data(' ');
+            }
         }
-        if(fb_dir_entry[j].fattrib & AM_DIR)
+        else
         {
-            display_data(display_dir_char);
-        } else {
-            display_data(' ');
+            if (selected)
+            {
+                display_setinverse(true);
+            }
+            if(fb_dir_entry[j].fattrib & AM_DIR)
+            {
+                display_data(display_dir_char);
+            } else {
+                display_data(' ');
+            }
         }
 
         display_print(fb_dir_entry[j].fname, 0, LCD_LINE_SIZE-2);
@@ -502,7 +586,14 @@ void filebrowser_refresh(void)
     }
 
     display_setcursor(0, fb_cursor_pos);
-    display_setinverse(true);
+    if (lcd)
+    {
+        display_data('>');
+    }
+    else
+    {
+        display_setinverse(true);
+    }
     // display_data(display_pointer_char);
 
     // Für Scrollenden Filename

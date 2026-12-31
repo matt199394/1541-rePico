@@ -9,12 +9,38 @@
 #include "drive.h"
 #include "files.h"
 #include "sound.h"
+#include "fs_lock.h"
+
+#ifdef DIAG_TIMING
+#include "hardware/timer.h"
+volatile uint32_t diag_period_us = 0;
+volatile uint32_t diag_last_ts = 0;
+volatile uint16_t diag_max_late_us = 0;
+volatile uint16_t diag_max_dur_us = 0;
+volatile uint32_t diag_cnt_late2 = 0;
+volatile uint32_t diag_cnt_late10 = 0;
+volatile uint32_t diag_cnt_total = 0;
+volatile uint32_t diag_cnt_R = 0;
+volatile uint32_t diag_cnt_E = 0;
+volatile uint32_t diag_cnt_B = 0;
+volatile uint32_t diag_cnt_S = 0;
+volatile uint32_t diag_cnt_brdy_jam = 0;   // BRDY pad low while it should be idle (HiZ, high)
+volatile uint32_t diag_cnt_sync_hijam = 0; // SYNC pad low while we drive it high
+volatile uint32_t diag_cnt_sync_lofail = 0;// SYNC pad high while we drive it low
+volatile uint8_t  diag_last_sync_low = 0;
+volatile uint32_t diag_sync_edges = 0;
+volatile uint8_t  diag_armed = 0;
+#endif
 
 // ----------------
 
 alarm_id_t stepper_alarm = 0;
 alarm_id_t writeback_alarm = 0;
 uint8_t stepper_signal_r_pos;
+
+// Ultimo byte GCR inviato: usato per riconoscere il SYNC (due 0xFF consecutivi).
+// Azzerato a ogni (ri)avvio del bytetimer per evitare falsi SYNC sul primo byte.
+static volatile uint8_t old_gcr_byte = 0;
 
 /////////////////////////////////////////////////////////////////////
 
@@ -30,6 +56,8 @@ int64_t steppertimer_callback(alarm_id_t id, void *user_data)
     akt_track_pos = 0;
 
     akt_half_track = selected_track&0x7E;
+
+    (void) disk_track_load(akt_half_track >> 1);
 
     start_bytetimer(akt_half_track);
     send_byte_ready = true;
@@ -100,27 +128,9 @@ int64_t writeback_callback(alarm_id_t id, void *user_data)
 
     writeback_alarm = 0;
 
-    FRESULT fr;
-
-    fr = f_open(&fd, image_filename, FA_CREATE_ALWAYS|FA_WRITE);
-    if (FR_OK == fr)
+    if (disk_writeback_file())
     {
-        int8_t file_op_status = 0;
-        if (D64_IMAGE == akt_image_type)
-        {
-            file_op_status = write_disk(&fd, D64_IMAGE, NUM_TRACKS_MAX);
-        } else if (G64_IMAGE == akt_image_type)
-        {
-            file_op_status = write_disk(&fd, G64_IMAGE, NUM_TRACKS_MAX);
-        }
-        f_close(&fd);
-        if (0 < file_op_status)
-        {
-            image_dirty = false; // mark the image as not dirty, so we know it has been written back
-            // display message: "writeback successful"
-        } else {
-            // display message: "writeback failed"
-        }
+        image_dirty = false; // mark the image as not dirty, so we know it has been written back
     }
 
     is_image_mount = true; // we unblock the image-access
@@ -191,6 +201,7 @@ void init_writeprot(void)
 void unmount_image(void)
 {
     close_disk_image(&fd);
+    disk_close_image();
     is_image_mount = 0;
     akt_image_type = UNDEF_IMAGE;
     enable_write_protection();
@@ -372,7 +383,14 @@ void init_control_signals(void)
     // BYTE_READY_PORT &= ~(1<<BYTE_READY);
 
     gpio_init(GPIO_SYNC);
+#ifdef DIAG_SYNC_MON
+    gpio_set_pulls(GPIO_SYNC, false, false);
+    gpio_set_dir(GPIO_SYNC, GPIO_IN);
+    gpio_set_irq_enabled(GPIO_SYNC, GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL, true);
+#else
+    gpio_put(GPIO_SYNC, true);              // livello di riposo HIGH prima di abilitare l'uscita
     gpio_set_dir(GPIO_SYNC, GPIO_OUT);
+#endif
 
     gpio_set_drive_strength(GPIO_SYNC, GPIO_DRIVE_STRENGTH_12MA);
 
@@ -411,8 +429,8 @@ void init_control_signals(void)
 void init_soe_gatearray(void)
 {
     gpio_init(GPIO_SOE_GA);
+    gpio_put(GPIO_SOE_GA, false);           // SOE gate array disabilitato (low) prima di abilitare l'uscita
     gpio_set_dir(GPIO_SOE_GA, GPIO_OUT);
-    set_soe_gatearray();
 }
 
 /////////////////////////////////////////////////////////////////////
@@ -426,6 +444,12 @@ void init_bytetimer(void)
 
 void start_bytetimer(uint8_t half_track)
 {
+    old_gcr_byte = 0;                       // nessun falso SYNC sul primo byte della traccia
+#ifdef DIAG_TIMING
+    diag_period_us = (uint32_t) bytetimer_values[d64_track_zone[half_track>>1]];
+    diag_last_ts = 0;
+    diag_armed = 0;
+#endif
     (void) add_repeating_timer_us(-bytetimer_values[d64_track_zone[half_track>>1]], repeating_timer_callback, NULL, &bytetimer);
 }
 
@@ -449,45 +473,99 @@ bool repeating_timer_callback(__unused struct repeating_timer *t)
     // ISR wird alle 26,28,30 oder 32µs aufgerufen
     // Je nach dem welche Spur gerade aktiv ist
 
+#ifdef DIAG_TIMING
+    uint32_t diag_ts_start = timer_hw->timerawl;
+    if (diag_last_ts != 0)
+    {
+        int32_t diag_delta = (int32_t) (diag_ts_start - diag_last_ts);
+        int32_t diag_late = diag_delta - (int32_t) diag_period_us;
+        if (diag_late > 0)
+        {
+            if (diag_late > (int32_t) diag_max_late_us) { diag_max_late_us = (uint16_t) diag_late; }
+            if (diag_late > 2)  { diag_cnt_late2++; }
+            if (diag_late > 10) { diag_cnt_late10++; }
+        }
+    }
+    diag_last_ts = diag_ts_start;
+    diag_cnt_total++;
+    if (get_so_status() && get_motor_status() && is_image_mount) { diag_armed = 1; }
+    if (diag_armed)
+    {
+        if (!gpio_get(GPIO_BRDY)) { diag_cnt_brdy_jam++; }
+        if (diag_last_sync_low)   { if (gpio_get(GPIO_SYNC))  { diag_cnt_sync_lofail++; } }
+        else                      { if (!gpio_get(GPIO_SYNC)) { diag_cnt_sync_hijam++; } }
+    }
+#endif
+
     uint8_t akt_gcr_byte = 0x00;
 
     if(get_so_status())
     {
-        static uint8_t old_gcr_byte = 0;
+#ifdef DIAG_TIMING
+        diag_cnt_R++;
+#endif
         uint8_t is_sync;
         // LESE MODUS
         // Daten aus Ringpuffer senden wenn Motor an und ein Image gemountet ist
-        if(get_motor_status() && is_image_mount)
+        if(get_motor_status() && is_image_mount && (g64_tracklen[akt_half_track>>1] > 0))
         {                                                               // Wenn Motor läuft
-            akt_gcr_byte = g64_tracks[akt_half_track>>1][akt_track_pos++];          // Nächstes GCR Byte holen
-            if(akt_track_pos == g64_tracklen[akt_half_track>>1]) akt_track_pos = 0; // Ist Spurende erreicht? Zurück zum Anfang
+            const uint8_t track_nr = akt_half_track >> 1;
+            if (akt_track_pos >= g64_tracklen[track_nr]) akt_track_pos = 0;
+            akt_gcr_byte = gcr_track_active[akt_track_pos++];          // Nächstes GCR Byte holen
+            if(akt_track_pos >= g64_tracklen[track_nr]) akt_track_pos = 0; // Ist Spurende erreicht? Zurück zum Anfang
 
             if((GCR_SYNCMARK == akt_gcr_byte) && (GCR_SYNCMARK == old_gcr_byte))    // Prüfen auf SYNC (mindesten 2 aufeinanderfolgende 0xFF)
             {                                                           // Wenn SYNC
+#ifdef DIAG_TIMING
+                diag_cnt_S++;
+#endif
+#ifndef DIAG_SYNC_MON
                 clear_sync();                                           // SYNC Leitung auf Low setzen
+#endif
                 is_sync = 1;                                            // SYNC Merker auf 1
+#ifdef DIAG_TIMING
+                diag_last_sync_low = 1;
+#endif
             }
             else
             {                                                           // Wenn kein SYNC
+#ifndef DIAG_SYNC_MON
                 set_sync();                                             // SYNC Leitung auf High setzen
+#endif
                 is_sync = 0;                                            // SYNC Merker auf 0
+#ifdef DIAG_TIMING
+                diag_last_sync_low = 0;
+#endif
             }
         }
         else
         {                                                               // Wenn Motor nicht läuft
             akt_gcr_byte = 0x00;                                        // 0 senden wenn Motor aus
             is_sync = 0;                                                // SYNC Merker auf 0
+#ifndef DIAG_SYNC_MON
+            set_sync();                                                 // SYNC a riposo HIGH
+#endif
+#ifdef DIAG_TIMING
+            diag_last_sync_low = 0;
+#endif
         }
 
         // SOE
         // Unabhängig ob der Motor läuft oder nicht
         if(get_soe_status())
         {
+#ifdef DIAG_TIMING
+            diag_cnt_E++;
+#endif
             if(!is_sync)
             {
                 gpio_set_dir_out_masked(PAPORT_MASK);
                 out_gcr_byte(akt_gcr_byte);
+#ifdef DIAG_TIMING
+                diag_cnt_B++;
+#endif
 
+#ifndef DIAG_NO_BRDY
                 if(send_byte_ready)
                 {
                     // BYTE_READY für 3µs löschen
@@ -495,6 +573,7 @@ bool repeating_timer_callback(__unused struct repeating_timer *t)
                     busy_wait_us(3);
                     set_byte_ready();
                 }
+#endif
             }
             // else --> kein Byte senden !!
         }
@@ -503,6 +582,12 @@ bool repeating_timer_callback(__unused struct repeating_timer *t)
     else
     {
         // SCHREIB MODUS
+#ifndef DIAG_SYNC_MON
+        set_sync();                                                     // SYNC a riposo HIGH anche in scrittura
+#ifdef DIAG_TIMING
+        diag_last_sync_low = 0;
+#endif
+#endif
 
         if (!block_data_changes)    // only accept changes when no image-dump is happening
         {
@@ -513,6 +598,7 @@ bool repeating_timer_callback(__unused struct repeating_timer *t)
                 gpio_set_dir_in_masked(PAPORT_MASK);
                 akt_gcr_byte = in_gcr_byte();
 
+#ifndef DIAG_NO_BRDY
                 if(send_byte_ready)
                 {
                     // BYTE_READY für 3µs löschen
@@ -520,23 +606,36 @@ bool repeating_timer_callback(__unused struct repeating_timer *t)
                     busy_wait_us(3);
                     set_byte_ready();
                 }
+#endif
             }
 
             // Daten aus Ringpuffer senden wenn Motor an
-            if(get_motor_status())
+            if(get_motor_status() && is_image_mount)
             {
-                if (!track_is_written)
+                const uint8_t track_nr = akt_half_track >> 1;
+                if (g64_tracklen[track_nr] > 0)
                 {
-                    track_write_nr  = akt_half_track>>1;
-                    track_write_pos = akt_track_pos;
+                    if (akt_track_pos >= g64_tracklen[track_nr]) akt_track_pos = 0;
+                    if (!track_is_written)
+                    {
+                        track_write_nr  = track_nr;
+                        track_write_pos = akt_track_pos;
+                    }
+                    // Wenn Motor läuft
+                    gcr_track_active[akt_track_pos++] = akt_gcr_byte;  // Nächstes GCR Byte schreiben
+                    disk_active_dirty = true;
+                    track_is_written = true;
+                    if(akt_track_pos >= g64_tracklen[track_nr]) akt_track_pos = 0;    // Ist Spurende erreicht? Zurück zum Anfang
                 }
-                // Wenn Motor läuft
-                g64_tracks[akt_half_track>>1][akt_track_pos++] = akt_gcr_byte;  // Nächstes GCR Byte schreiben
-                track_is_written = true;
-                if(akt_track_pos == g64_tracklen[akt_half_track>>1]) akt_track_pos = 0;    // Ist Spurende erreicht? Zurück zum Anfang
             }
         }
     }
+#ifdef DIAG_TIMING
+    {
+        uint32_t diag_dur = timer_hw->timerawl - diag_ts_start;
+        if (diag_dur > diag_max_dur_us) { diag_max_dur_us = (uint16_t) diag_dur; }
+    }
+#endif
     return true;
 }
 

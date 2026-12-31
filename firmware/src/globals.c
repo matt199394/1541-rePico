@@ -26,7 +26,6 @@ const uint8_t default_d64_track_zone[NUM_TRACKS_MAX] = {0,0,0,0,0,0,0,0,0,0,0,0,
                                             2,2,2,2,2,2,                        //Spuren 25-30
                                             3,3,3,3,3,3,3,3,3,3,3,3};           //Spuren 31-42
 
-uint8_t d64_sector_puffer[21*D64_SECTOR_SIZE+5];
 
 
 const uint8_t g64_head[] = {'G','C','R','-','1','5','4','1', G64_VERSION, G64_TRACKCOUNT*2, (G64_TRACKSIZE&0xff), ((G64_TRACKSIZE>>8)&0xff)};
@@ -37,8 +36,14 @@ const uint8_t g64_speedzones[NUM_SPEEDZONES] = { 3, 2, 1, 0};
 
 uint16_t g64_tracklen[G64_TRACKCOUNT];
 
-// enough space to store 42 tracks, each 7928 bytes byte length
-uint8_t g64_tracks[G64_TRACKCOUNT][G64_TRACKSIZE];
+// Raw 42-track D64 image buffer (replaces former full GCR image in RAM).
+uint8_t d64_image_buffer[D64_IMAGE_BUFFER_SIZE];
+
+// Active GCR track (played/recorded in real time) and work track buffer.
+uint8_t gcr_track_active[GCR_TRACK_BUFFER_SIZE];
+uint8_t gcr_track_work[GCR_TRACK_BUFFER_SIZE];
+
+volatile bool disk_active_dirty = false;
 
 uint8_t id1 = 0;    // id1 and id2 identify a floppy-disk
 uint8_t id2 = 0;    // - these need to change to .. signal a disk-change or after a format...

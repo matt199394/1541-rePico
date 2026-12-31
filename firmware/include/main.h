@@ -53,7 +53,7 @@ extern FIL         fd;             // file descriptor for every open file
 extern FILINFO     fb_dir_entry[LCD_LINE_COUNT];
 //
 //
-#define ROTARY_DEBOUNCE_TIME    (200)
+#define ROTARY_DEBOUNCE_TIME    (200)  // non piu' usato: l'encoder e' decodificato in quadratura
 #define BUTTON_DEBOUNCE_TIME    (100)
 
 extern alarm_id_t input_debounce_alarm;

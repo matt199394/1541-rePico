@@ -9,6 +9,13 @@
 
 extern uint8_t DEV_I2C_ADDR;
 
+static bool display_lcd_mode = false;
+
+bool display_is_lcd(void)
+{
+    return display_lcd_mode;
+}
+
 uint8_t display_init(void)
 {
     my_i2c_init();
@@ -30,6 +37,7 @@ uint8_t display_init(void)
         (OLED_I2C_ADDR_1 == DEV_I2C_ADDR))
     {
         // OLED attached via I2C
+        display_lcd_mode    = false;
         display_setup       = &oled_setup;
         display_clear       = &oled_clear;
         display_data        = &oled_data;
@@ -42,6 +50,7 @@ uint8_t display_init(void)
         display_setinverse  = &oled_setinverse;
     } else {
         // -> we may have an LCD attached
+        display_lcd_mode    = true;
         display_setup       = &lcd_setup;
         display_clear       = &lcd_clear;
         display_data        = &lcd_data;

@@ -18,28 +18,29 @@
 #include "p4_menu.h"
 #include "vic20_menu.h"
 #include "fe3loader.h"
+#include "fs_lock.h"
 
 #define MAX_DIR_ENTRIES (128)
 
+// temporary linear menu-file buffer lives in d64_image_buffer (tracks 0..12 are free)
+#define MENU_TEMP_MAX_BLOCKS (64)
+
 void generate_empty_image(const uint8_t image_id1, const uint8_t image_id2, const uint8_t track_number)
 {
+    (void) image_id1;
+    (void) image_id2;
+    (void) track_number;
+
+    memset(d64_image_buffer,  0, sizeof(d64_image_buffer));
     memset(g64_jumptable,     0, sizeof(g64_jumptable));
     memset(g64_speedtable,    0, sizeof(g64_speedtable));
-    memset(d64_sector_puffer, 0, sizeof(d64_sector_puffer));
+    memset(g64_tracklen,      0, sizeof(g64_tracklen));
     memcpy(d64_track_zone, default_d64_track_zone, sizeof(default_d64_track_zone));
-
-    for(uint8_t track_nr=0; track_nr<track_number; ++track_nr)
-    {
-        g64_jumptable[track_nr*2]  = (uint32_t) (G64_HEADERSIZE+track_nr*(G64_TRACKSIZE+sizeof(g64_tracklen[0])));
-        g64_speedtable[track_nr*2] = (uint32_t) (g64_speedzones[d64_track_zone[track_nr]]);
-
-        convert_d64track2gcr(track_nr, image_id1, image_id2);
-    }
 }
 
 void generate_bam(const char* const image_name, const uint8_t* const image_id_buffer)
 {
-    uint8_t* P = &d64_sector_puffer[1];
+    uint8_t* P = &d64_image_buffer[((uint32_t) d64_track_offset[DIRECTORY_TRACK]) << 8];
 
     memset(P, 0, 256);
     P[0]=DIRECTORY_TRACK+1;  // we fill this in, when populating the directory
@@ -63,9 +64,9 @@ void generate_bam(const char* const image_name, const uint8_t* const image_id_bu
 
 void generate_directory_entry(const char* filename, const uint8_t filetype, const uint8_t des_track, const uint8_t des_sector, const uint16_t size)
 {
-    // assumption: d64_sector_puffer holds entire DIRECTORY_TRACK 18!!
+    // operate directly on the directory track of d64_image_buffer
     uint8_t*    P;
-    uint8_t*    dir_basesector_P = &d64_sector_puffer[1];
+    uint8_t*    dir_basesector_P = &d64_image_buffer[((uint32_t) d64_track_offset[DIRECTORY_TRACK]) << 8];
     uint8_t*    dir_sector_P = dir_basesector_P;
     uint8_t     next_sector = 1;    // first dir sector (after bam)
     const uint8_t num_of_sectors = d64_sector_count[d64_track_zone[DIRECTORY_TRACK]];
@@ -115,21 +116,21 @@ void generate_directory_entry(const char* filename, const uint8_t filetype, cons
 
 size_t generate_menu_file(DIR* dir_obj, const uint8_t* dir_path, const uint8_t dest_track, const uint8_t max_blocks)
 {
+    (void) dest_track;
     FILINFO     fb_dir_menu_entry;
 
     uint8_t*    P;
-    uint8_t*    P_limit = &g64_tracks[NUM_TRACKS_STD-1][G64_TRACKSIZE-1];
-    uint8_t*    file_sector_P  = g64_tracks[dest_track];
+    uint8_t*    file_sector_P  = d64_image_buffer;   // temporary linear buffer (tracks 0..12 are free)
+    uint8_t     blocks = max_blocks;
+    if ((0 == blocks) || (blocks > MENU_TEMP_MAX_BLOCKS)) { blocks = MENU_TEMP_MAX_BLOCKS; }
+    uint8_t*    P_limit = file_sector_P;
     const uint8_t*    charP = dir_path;
     const char last_text[] = {">> OUT OF MEMORY <<"};
 
     char        file_extension[5]={0};
 
     P = file_sector_P;
-    if (0 < max_blocks)
-    {
-        P_limit = P+D64_SECTOR_SIZE*(max_blocks-1)+1;
-    }
+    P_limit = P+D64_SECTOR_SIZE*(blocks-1)+1;
     // create file-entry header
     *P++ = 0x01;
     *P++ = 0x08;
@@ -230,19 +231,20 @@ size_t generate_menu_file(DIR* dir_obj, const uint8_t* dir_path, const uint8_t d
 
 size_t generate_textmenu_file(FIL* file_obj, FILINFO* file_info, const uint8_t* dir_path, const uint8_t dest_track, const uint8_t max_blocks)
 {
+    (void) dest_track;
 #define TXT_LINESIZE_MAX    (40)
 
+    FILINFO     fb_dir_menu_entry;
+
     uint8_t*    P;
-    uint8_t*    P_limit = &g64_tracks[NUM_TRACKS_STD-1][G64_TRACKSIZE-1];
-    uint8_t*    file_sector_P  = g64_tracks[dest_track];
+    uint8_t*    file_sector_P  = d64_image_buffer;   // temporary linear buffer (tracks 0..12 are free)
+    uint8_t     blocks = max_blocks;
+    if ((0 == blocks) || (blocks > MENU_TEMP_MAX_BLOCKS)) { blocks = MENU_TEMP_MAX_BLOCKS; }
     const uint8_t*    charP = dir_path;
     const char last_text[] = {">> OUT OF MEMORY <<"};
 
     P = file_sector_P;
-    if (0 < max_blocks)
-    {
-        P_limit = P+D64_SECTOR_SIZE*(max_blocks-1)+1;
-    }
+    uint8_t*    P_limit = P+D64_SECTOR_SIZE*(blocks-1)+1;
     // create file-entry header
     *P++ = 0x01;
     *P++ = 0x08;
@@ -306,7 +308,7 @@ size_t generate_textmenu_file(FIL* file_obj, FILINFO* file_info, const uint8_t* 
                 // we are done.. file read completely
                 break;
             }
-            (void) f_lseek(file_obj, file_offset);
+            fr = f_lseek(file_obj, file_offset);
         } else {
             return 0;
         }
@@ -330,30 +332,6 @@ void create_menu_image(const char* menu_path, menu_content_t* menu_obj, uint8_t*
     const uint8_t my_id2 = id_buffer[1];
     size_t menu_file_len = 0;
 
-    generate_empty_image(my_id1,my_id2,num_max_tracks);
-
-    // generates menu-datafile..
-    switch (menu_obj->content_type)
-    {
-        case MENU_CONTENT_DIR:
-            menu_file_len = generate_menu_file(menu_obj->dir_obj, menu_path, SCRATCH_TRACK, datafile_limit);
-            break;
-        case MENU_CONTENT_FILE:
-            menu_file_len = generate_textmenu_file(menu_obj->file_obj, menu_obj->file_info, menu_path, SCRATCH_TRACK, datafile_limit);
-            break;
-        default:
-            return;
-    }
-
-    (void) fill_tracks_with_file(MENU_DATA_TRACK, g64_tracks[SCRATCH_TRACK], menu_file_len, FILL_UP, num_max_tracks, my_id1, my_id2);
-
-    // need to clean out temporary data from "generate_menu_file" in track-buffer memory
-    memset(d64_sector_puffer, 0, sizeof(d64_sector_puffer));
-    for(uint8_t track_nr=SCRATCH_TRACK; track_nr<num_max_tracks; ++track_nr)
-    {
-        convert_d64track2gcr(track_nr, my_id1, my_id2);
-    }
-
     /* create this disklayout
 
         T01  ====== upper limit
@@ -376,6 +354,26 @@ void create_menu_image(const char* menu_path, menu_content_t* menu_obj, uint8_t*
 
         T35  ====== lower limit
     */
+
+    generate_empty_image(my_id1,my_id2,num_max_tracks);
+
+    // generates menu-datafile..
+    switch (menu_obj->content_type)
+    {
+        case MENU_CONTENT_DIR:
+            menu_file_len = generate_menu_file(menu_obj->dir_obj, menu_path, SCRATCH_TRACK, datafile_limit);
+            break;
+        case MENU_CONTENT_FILE:
+            menu_file_len = generate_textmenu_file(menu_obj->file_obj, menu_obj->file_info, menu_path, SCRATCH_TRACK, datafile_limit);
+            break;
+        default:
+            return;
+    }
+
+    (void) fill_tracks_with_file(MENU_DATA_TRACK, d64_image_buffer, menu_file_len, FILL_UP, num_max_tracks, my_id1, my_id2);
+
+    // clean out temporary data in tracks 0..12 (before directory/data tracks)
+    memset(d64_image_buffer, 0, ((uint32_t) d64_track_offset[13]) << 8);
 
     int8_t last_track;
     last_track = fill_tracks_with_file(SELECTOR_TRACK,  (uint8_t*) &selector_prg[0],     selector_prg_len,     FILL_DOWN, num_max_tracks, my_id1, my_id2);
@@ -401,8 +399,10 @@ void create_menu_image(const char* menu_path, menu_content_t* menu_obj, uint8_t*
     uint8_t intro_track = last_track+1;
     (void)       fill_tracks_with_file(intro_track,     (uint8_t*) &intro_prg[0],        intro_prg_len,        FILL_DOWN, num_max_tracks, my_id1, my_id2);
 
-
-    memset(d64_sector_puffer, 0, sizeof(d64_sector_puffer));
+    {
+        uint32_t dir_offset = ((uint32_t) d64_track_offset[DIRECTORY_TRACK]) << 8;
+        memset(&d64_image_buffer[dir_offset], 0, (size_t) d64_sector_count[d64_track_zone[DIRECTORY_TRACK]] * D64_SECTOR_SIZE);
+    }
     generate_bam("- 1541 REPICO -", id_buffer);
     // create a file-entry in the directory...
     generate_directory_entry("SELECTOR", CBMDOS_TYPE_PRG, SELECTOR_TRACK  ,0,((uint16_t) (selector_prg_len/254))+1);
@@ -414,7 +414,6 @@ void create_menu_image(const char* menu_path, menu_content_t* menu_obj, uint8_t*
     generate_directory_entry("DATAFILE", CBMDOS_TYPE_PRG, MENU_DATA_TRACK ,0,((uint16_t) (menu_file_len/254))+1);
     generate_directory_entry("LOADER",   CBMDOS_TYPE_PRG, fe3loader_track ,0,((uint16_t) (fe3loader_prg_len/254))+1);
     generate_directory_entry("INTRO",    CBMDOS_TYPE_PRG, intro_track     ,0,((uint16_t) (intro_prg_len/254))+1);
-    convert_d64track2gcr(DIRECTORY_TRACK, my_id1, my_id2);
 
     strcpy(image_name_p, "\x06\xff ONSCREEN MENU ");
     *id1_p = my_id1;

@@ -16,12 +16,27 @@
         "PICO_BOARD": "pico2",
         "PCB_VERSION": "17"
       }
+    },
+    {
+      "name": "pico1_v16",
+      "displayName": "Pico 1 build (PCB v16)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-pico1",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "PICO_BOARD": "pico",
+        "PCB_VERSION": "16"
+      }
     }
   ],
   "buildPresets": [
     {
       "name": "default",
       "configurePreset": "default"
+    },
+    {
+      "name": "pico1_v16",
+      "configurePreset": "pico1_v16"
     }
   ]
 }

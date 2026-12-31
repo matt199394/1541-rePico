@@ -42,6 +42,9 @@ _EXTERN_ void (*display_setinverse)(bool inverse);
 // detect the display type & set it up
 uint8_t display_init(void);
 
+// true when an HD44780 LCD (PCF8574 backpack) is active, false for OLED
+bool display_is_lcd(void);
+
 char* dez2out(int32_t value, uint8_t digits, char* dest);
 char* hex2out(uint32_t dez, uint8_t digits, char* dest);
 

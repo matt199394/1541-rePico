@@ -43,45 +43,66 @@ uint16_t menu_update(const uint8_t key_code)
     {
         case KEY0_DOWN:
             {
-                if(current_menu->lcd_cursor_pos > 0)
+                if (0 < current_menu->entry_count)
                 {
-                    current_menu->lcd_cursor_pos--;
+                    uint8_t selected = current_menu->lcd_window_pos + current_menu->lcd_cursor_pos;
+                    if (selected > 0)
+                    {
+                        if (current_menu->lcd_cursor_pos > 0)
+                        {
+                            current_menu->lcd_cursor_pos--;
+                        }
+                        else
+                        {
+                            current_menu->lcd_window_pos--;
+                        }
+                    }
+                    else
+                    {
+                        // wrap around to the last entry
+                        if (current_menu->entry_count > current_menu->lcd_row_count)
+                        {
+                            current_menu->lcd_window_pos = current_menu->entry_count - current_menu->lcd_row_count;
+                            current_menu->lcd_cursor_pos = current_menu->lcd_row_count - 1;
+                        }
+                        else
+                        {
+                            current_menu->lcd_window_pos = 0;
+                            current_menu->lcd_cursor_pos = current_menu->entry_count - 1;
+                        }
+                    }
                     current_menu->view_obsolete = 1;
                     command = MC_CHANGE_ENTRY;
                     value = current_menu->entry_list[current_menu->lcd_window_pos + current_menu->lcd_cursor_pos].id;
-                }
-                else
-                {
-                    if(current_menu->lcd_window_pos > 0)
-                    {
-                        current_menu->lcd_window_pos--;
-                        current_menu->view_obsolete = 1;
-                        command = MC_CHANGE_ENTRY;
-                        value = current_menu->entry_list[current_menu->lcd_window_pos + current_menu->lcd_cursor_pos].id;
-                    }
                 }
             }
             break;
 
         case KEY1_DOWN:
             {
-                if(    (current_menu->lcd_cursor_pos < (current_menu->lcd_row_count-1))
-                    && (current_menu->lcd_cursor_pos < (current_menu->entry_count-1)))
+                if (0 < current_menu->entry_count)
                 {
-                    current_menu->lcd_cursor_pos++;
+                    uint8_t selected = current_menu->lcd_window_pos + current_menu->lcd_cursor_pos;
+                    if ((selected + 1) < current_menu->entry_count)
+                    {
+                        if (current_menu->lcd_cursor_pos < (current_menu->lcd_row_count - 1))
+                        {
+                            current_menu->lcd_cursor_pos++;
+                        }
+                        else
+                        {
+                            current_menu->lcd_window_pos++;
+                        }
+                    }
+                    else
+                    {
+                        // wrap around to the first entry
+                        current_menu->lcd_window_pos = 0;
+                        current_menu->lcd_cursor_pos = 0;
+                    }
                     current_menu->view_obsolete = 1;
                     command = MC_CHANGE_ENTRY;
                     value = current_menu->entry_list[current_menu->lcd_window_pos + current_menu->lcd_cursor_pos].id;
-                }
-                else
-                {
-                    if(current_menu->lcd_window_pos < (current_menu->entry_count - current_menu->lcd_row_count))
-                    {
-                        current_menu->lcd_window_pos++;
-                        current_menu->view_obsolete = 1;
-                        command = MC_CHANGE_ENTRY;
-                        value = current_menu->entry_list[current_menu->lcd_window_pos + current_menu->lcd_cursor_pos].id;
-                    }
                 }
             }
             break;
@@ -98,7 +119,8 @@ uint16_t menu_update(const uint8_t key_code)
                     case ENTRY_MENU:
                         current_menu->entry_list[menu_index].menu->parent_menu = current_menu;
                         current_menu = current_menu->entry_list[menu_index].menu;
-                        current_menu->lcd_cursor_pos = 1;
+                        current_menu->lcd_window_pos = 0;
+                        current_menu->lcd_cursor_pos = (current_menu->entry_count > 1) ? 1 : 0;
                         current_menu->view_obsolete = 1;
                         break;
 
@@ -156,10 +178,18 @@ void menu_refresh()
     // Menu Neu Zeichnen
     display_clear();
 
+    const bool lcd = display_is_lcd();
+
     for(int i=0; (i<current_menu->lcd_row_count) && (i<current_menu->entry_count); i++)
     {
         display_setcursor(0,i);
-        if (current_menu->lcd_cursor_pos == i)
+        if (lcd)
+        {
+            // reserve column 0 for the selection marker '>'
+            display_data((current_menu->lcd_cursor_pos == i) ? '>' : ' ');
+            display_setcursor(1,i);
+        }
+        else if (current_menu->lcd_cursor_pos == i)
         {
             display_setinverse(true);
         }
@@ -202,7 +232,14 @@ void menu_refresh()
     }
 
     display_setcursor(0, current_menu->lcd_cursor_pos);
-    display_setinverse(true);
+    if (lcd)
+    {
+        display_data('>');
+    }
+    else
+    {
+        display_setinverse(true);
+    }
     // display_data(current_menu->lcd_cursor_char);
 }
 

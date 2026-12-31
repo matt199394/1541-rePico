@@ -226,12 +226,14 @@ void lcd_setbright( bool bright_on )
 
 ////////////////////////////////////////////////////////////////////////////////
 // set "inverse" mode for next display data
+// HD44780 LCDs have no per-character inverse mode; the selected row is
+// marked with a '>' prefix at column 0 by the menu/filebrowser rendering.
+// Keep cursor and blinking disabled.
 void lcd_setinverse(bool inverse)
 {
-    //  lcd_inverse = true;
-    // enable CURSOR at current possition...
+    (void) inverse;
     lcd_command( LCD_SET_DISPLAY |
                  LCD_DISPLAY_ON |
-                 LCD_CURSOR_ON |
-                 LCD_BLINKING_ON );
+                 LCD_CURSOR_OFF |
+                 LCD_BLINKING_OFF );
 }

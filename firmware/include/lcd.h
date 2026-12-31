@@ -37,9 +37,13 @@
 ////////////////////////////////////////////////////////////////////////////////
 // Zeilendefinitionen des verwendeten LCD
 
-// LCD 16x4
+// LCD 16x2
 #define LCD_COLS (16)
-#define LCD_ROWS (4)
+#define LCD_ROWS (2)
+
+// LCD 16x4
+// #define LCD_COLS (16)
+// #define LCD_ROWS (4)
 
 // LCD 20x4
 // #define LCD_COLS (20)

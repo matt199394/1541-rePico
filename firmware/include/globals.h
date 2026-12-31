@@ -46,7 +46,6 @@ extern uint8_t d64_track_zone[NUM_TRACKS_MAX];
 extern const uint8_t default_d64_track_zone[NUM_TRACKS_MAX];
 
 #define D64_SECTOR_SIZE (256)
-extern uint8_t d64_sector_puffer[21*D64_SECTOR_SIZE+5];
 
 extern const uint8_t g64_head[12];
 extern uint32_t g64_jumptable[2*G64_TRACKCOUNT];
@@ -58,8 +57,29 @@ extern const uint8_t g64_speedzones[NUM_SPEEDZONES];
 
 extern uint16_t g64_tracklen[G64_TRACKCOUNT];
 
-// enough space to store 42 tracks, each 7928 bytes byte length
-extern uint8_t g64_tracks[G64_TRACKCOUNT][G64_TRACKSIZE];
+// Total number of 256 byte sectors of a 42 track D64 image (802 sectors).
+#define D64_TOTAL_SECTORS_MAX   (802)
+#define D64_IMAGE_BUFFER_SIZE   (D64_TOTAL_SECTORS_MAX * D64_SECTOR_SIZE) // 205312 bytes
+
+// Extra guard bytes after a G64 track: the GCR decoder/encoder relies on a
+// little scratch space past the logical track end for wrapped bytes.
+#define GCR_TRACK_BUFFER_SIZE   (G64_TRACKSIZE + 512)
+
+// Raw 42-track D64 image buffer. Used for:
+//  - D64 images read from SD card (whole image kept in RAM)
+//  - generated virtual images (selector/menu/TXT/PRG)
+// This replaces the former full GCR image (g64_tracks[42][7928]) which
+// did not fit into RP2040 SRAM.
+extern uint8_t d64_image_buffer[D64_IMAGE_BUFFER_SIZE];
+
+// Active GCR track played/recorded in real time by the byte timer ISR.
+extern uint8_t gcr_track_active[GCR_TRACK_BUFFER_SIZE];
+
+// Work buffer for GUI/save/metadata operations (G64 read, D64 conversion).
+extern uint8_t gcr_track_work[GCR_TRACK_BUFFER_SIZE];
+
+// Set by the byte timer ISR when the active GCR track was modified.
+extern volatile bool disk_active_dirty;
 
 extern uint8_t id1;    // id1 and id2 identify a floppy-disk
 extern uint8_t id2;    // - these need to change to .. signal a disk-change or after a format...
